@@ -25,6 +25,7 @@ HELP = """Commands (use quotes for text with spaces):
   close   <INCIDENT_ID> "<reason>"
   status  <INCIDENT_ID> SAFE|NEED_HELP|LEFT_AREA
   attach  <INCIDENT_ID> <file_name>       download an attachment directly from its publisher
+  sync                        get all ACTIVE alerts matching my subscriptions (TCP, 2.10)
   alerts                      incidents this client has received
   ack on|off                   off = never ACK (demo of server retransmission)
   raw <json>                   send any text as-is, e.g. raw {"type":"SUBSCRIBE","rq":99}
@@ -104,6 +105,10 @@ def run_command(client, line):
             print("->", client.attach(upper[0], args[1]))
             return True
 
+        elif command == "sync":
+            print("->", client.get_active_alerts())
+            return True
+        
         elif command == "alerts":
             incidents = client.get_incidents()
             if not incidents:
@@ -158,18 +163,20 @@ def main():
     parser.add_argument("--ip", default="127.0.0.1")
     parser.add_argument("--server-ip", default=config.SERVER_IP)
     parser.add_argument("--server-port", type=int, default=config.SERVER_UDP_PORT)
+    parser.add_argument("--server-tcp-port", type=int, default=config.SERVER_TCP_PORT)
     parser.add_argument("--log", default=None, help="also write the log to this file")
-    parser.add_argument("--auto-register", action="store_true", help="send REGISTER at startup")
+    parser.add_argument("--auto-register", action="store_true", help="send REGISTER, then sync, at startup")
     args = parser.parse_args()
 
     client = Client(args.name, args.role, ip=args.ip, udp_port=args.port,
                     tcp_port=args.tcp_port, server=(args.server_ip, args.server_port),
-                    logfile=args.log)
+                    logfile=args.log, server_tcp_port=args.server_tcp_port))
     client.start()
     print("Type 'help' for commands.")
 
     if args.auto_register:
         run_command(client, "register")
+        run_command(client, "sync")
 
     try:
         while True:

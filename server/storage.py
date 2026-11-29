@@ -31,15 +31,64 @@ class Storage:
 
         # Recover previous information
         if self.path.exists():
-            saved_data = json.loads(
-                self.path.read_text(encoding="utf-8")
-            )
-            self.data.update(saved_data)
-            self._recover_after_restart()   # Phase 2
+            saved_data = self._load_saved_state()
+            if saved_data is not None:
+                self.data.update(saved_data)
+                self._recover_after_restart()   # Phase 2
+                self._log_recovery_summary()    # Phase 3: show what survived the crash
+        else:
+            log.info("[START] no saved state at %s, starting empty", self.path)
 
         # Tracks clients registered during the current run
         self.online = {}
 
+    # -----------------------------------
+    # Phase 3: crash recovery helpers
+    # -----------------------------------
+    def _load_saved_state(self):
+        """Read the saved JSON. If it is unreadable, keep a copy and start empty instead of crashing.
+
+        _save() writes a .tmp file then os.replace()s it, so a crash in the middle of a save
+        leaves the previous complete file. This branch only covers a file damaged by hand.
+        """
+
+        try:
+            saved = json.loads(self.path.read_text(encoding="utf-8"))
+            if not isinstance(saved, dict):
+                raise ValueError("top level is not a JSON object")
+            return saved
+
+        except (ValueError, OSError) as error:
+            backup = self.path.with_name(self.path.name + ".corrupt")
+            os.replace(self.path, backup)
+            log.error("[RESTART] %s is unreadable (%s); moved it to %s and starting empty",
+                      self.path, error, backup.name)
+            return None
+
+    def _log_recovery_summary(self):
+        """One block in the server log listing everything recovered from disk (for the demo)."""
+
+        incidents = self.data["incidents"].values()
+        active = sorted(i["incident_id"] for i in incidents if i["status"] == "ACTIVE")
+        closed = sorted(i["incident_id"] for i in incidents if i["status"] == "CLOSED")
+        with_files = sorted("%s:%s(%s)" % (i["incident_id"], i["attachment"], i["publisher"])
+                            for i in incidents if i["attachment"] != "NONE")
+
+        delivery_counts = {}
+        for state in self.data["deliveries"].values():
+            delivery_counts[state] = delivery_counts.get(state, 0) + 1
+
+        log.info("[RESTART] recovered state from %s", self.path)
+        log.info("[RESTART]   users: %d %s", len(self.data["users"]), sorted(self.data["users"]))
+        log.info("[RESTART]   subscriptions: %d",
+                 sum(len(u["subscriptions"]) for u in self.data["users"].values()))
+        log.info("[RESTART]   incidents ACTIVE: %s  CLOSED: %s", active, closed)
+        log.info("[RESTART]   attachments (incident:file(publisher)): %s", with_files)
+        log.info("[RESTART]   status reports: %d", len(self.data["status_reports"]))
+        log.info("[RESTART]   deliveries: %s", delivery_counts)
+        log.info("[RESTART]   next incident ID: INC%03d", self.data["incident_counter"] + 1)
+        log.info("[RESTART]   clients must re-register (UDP sessions are not persisted)")
+    
     # -----------------------------------
     # Save the database
     # -----------------------------------

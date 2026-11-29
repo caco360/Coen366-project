@@ -170,7 +170,7 @@ def main():
 
     client = Client(args.name, args.role, ip=args.ip, udp_port=args.port,
                     tcp_port=args.tcp_port, server=(args.server_ip, args.server_port),
-                    logfile=args.log, server_tcp_port=args.server_tcp_port))
+                    logfile=args.log, server_tcp_port=args.server_tcp_port)
     client.start()
     print("Type 'help' for commands.")
 

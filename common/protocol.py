@@ -157,6 +157,17 @@ MESSAGE_SCHEMAS = {
         "required": {"rq", "number_alerts"},
         "optional": {"records"},
     },
+    "INCIDENT_RECORD": {
+        "required": {
+            "rq", "incident_id", "version", "category", "location",
+            "severity", "status", "title", "description", "attachment"
+        },
+        "optional": set(),
+    },
+    "ACTIVE_ALERTS_DENIED": {
+        "required": {"rq", "reason"},
+        "optional": set(),
+    },
 }
 
 

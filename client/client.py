@@ -49,7 +49,7 @@ NO_REPLY_WAIT = 1.0          # UNSUBSCRIBE / DE-REGISTER: the server only answer
 
 class Client:
 
-        def __init__(self, name, role, ip="127.0.0.1", udp_port=6001, tcp_port=None,
+    def __init__(self, name, role, ip="127.0.0.1", udp_port=6001, tcp_port=None,
                  server=(config.SERVER_IP, config.SERVER_UDP_PORT), logfile=None,
                  data_dir=config.USER_DATA_DIR, server_tcp_port=config.SERVER_TCP_PORT):
 

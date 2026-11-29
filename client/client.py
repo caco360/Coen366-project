@@ -28,7 +28,7 @@ import socket
 import threading
 from pathlib import Path
 
-from client import transfer
+from client import sync, transfer
 from common import config
 from common.log import get_logger
 from common.net import disable_udp_connreset
@@ -41,19 +41,22 @@ from common.protocol import (
 )
 
 NOTIFICATION_TYPES = {"ALERT", "ALERT_UPDATE", "ALL_CLEAR"}
+RECORD_FIELDS = ("incident_id", "version", "category", "location", "severity", "status",
+                 "title", "description", "attachment")          # fields of an INCIDENT_RECORD
 REPLY_TIMEOUT = 3.0          # seconds to wait for the server's reply to a request
 NO_REPLY_WAIT = 1.0          # UNSUBSCRIBE / DE-REGISTER: the server only answers on failure
 
 
 class Client:
 
-    def __init__(self, name, role, ip="127.0.0.1", udp_port=6001, tcp_port=None,
+        def __init__(self, name, role, ip="127.0.0.1", udp_port=6001, tcp_port=None,
                  server=(config.SERVER_IP, config.SERVER_UDP_PORT), logfile=None,
-                 data_dir=config.USER_DATA_DIR):
+                 data_dir=config.USER_DATA_DIR, server_tcp_port=config.SERVER_TCP_PORT):
 
         self.name = name
         self.role = role.upper()
         self.server = tuple(server)
+        self.server_tcp = (self.server[0], server_tcp_port)    # 2.10: GET_ACTIVE_ALERTS
 
         self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         disable_udp_connreset(self.sock)
@@ -89,6 +92,7 @@ class Client:
         self.displayed = []                 # notifications shown to the user (non-duplicates)
         self.duplicates = 0
         self.auto_ack = True                # `ack off` simulates a client that never ACKs
+        self.registered = False             # True after REGISTERED: used to auto-resume
 
         self.tcp = None                     # TCP listening socket (publishers only)
         self.running = False
@@ -127,7 +131,36 @@ class Client:
 
         Returns the reply message, or None if nothing arrived within `wait` seconds.
         Raises MalformedMessage if the fields are invalid (nothing is sent then).
+
+        Crash recovery: if we were registered but the server now answers Not_Registered,
+        the server restarted and forgot our UDP session (it keeps our profile on disk).
+        We then re-register, resync active alerts over TCP, and send the request once more.
         """
+
+        reply = self._exchange(msg_type, wait, fields)
+
+        if (self.registered and msg_type != "REGISTER" and reply is not None
+                and reply.get("reason") == "Not_Registered"):
+            self.log.info("[RESUME] server answered Not_Registered (it probably restarted): "
+                          "re-registering, syncing, then retrying %s", msg_type)
+            if self._resume():
+                reply = self._exchange(msg_type, wait, fields)
+
+        return reply
+
+    def _resume(self):
+        """Re-register after a server restart, then catch up on alerts we may have missed."""
+
+        reply = self._exchange("REGISTER", REPLY_TIMEOUT, self._register_fields())
+        if reply is None or reply["type"] != "REGISTERED":
+            self.log.info("[RESUME] re-registration failed: %s", reply)
+            return False
+
+        self.log.info("[RESUME] %s", self.get_active_alerts())
+        return True
+
+    def _exchange(self, msg_type, wait, fields):
+        """One request/reply round trip (no resume logic)."""
 
         message = build_message(msg_type, rq=self.rq.next(), **fields)
         replies = queue.Queue()
@@ -153,11 +186,18 @@ class Client:
     # =========================================================
     # Protocol operations (one per request type)
     # =========================================================
+    def _register_fields(self):
+        return dict(name=self.name, role=self.role, ip=self.ip,
+                    udp_port=self.udp_port, tcp_port=self.tcp_port)
+
     def register(self):
-        return self.request("REGISTER", name=self.name, role=self.role, ip=self.ip,
-                            udp_port=self.udp_port, tcp_port=self.tcp_port)
+        reply = self.request("REGISTER", **self._register_fields())
+        if reply is not None and reply["type"] == "REGISTERED":
+            self.registered = True
+        return reply
 
     def deregister(self, wait=NO_REPLY_WAIT):
+        self.registered = False
         return self.request("DE-REGISTER", wait=wait, name=self.name)
 
     def subscribe(self, location, category):
@@ -216,6 +256,47 @@ class Client:
     # =========================================================
     def attach(self, incident_id, file_name):
         return transfer.attach(self, incident_id, file_name)
+
+    # =========================================================
+    # Phase 3 (2.10): GET_ACTIVE_ALERTS over TCP (code in client/sync.py)
+    # =========================================================
+    def get_active_alerts(self):
+        return sync.get_active_alerts(self)
+
+    def merge_records(self, records):
+        """Merge INCIDENT_RECORDs from a sync into our local state. Returns how many were new.
+
+        A record is skipped if we already have that version or a newer one. Otherwise it
+        replaces our copy and its (Incident_ID, Version) is marked as seen, so if the server
+        later retransmits that same ALERT over UDP it is treated as a duplicate (still ACKed).
+        """
+
+        new = []
+
+        with self.lock:
+            for record in records:
+                key = (record["incident_id"], record["version"])
+                known = self.incidents.get(record["incident_id"])
+
+                if key in self.seen or (known and known["version"] >= record["version"]):
+                    continue
+
+                self.seen.add(key)
+                self.incidents[record["incident_id"]] = {f: record[f] for f in RECORD_FIELDS}
+                new.append(record)
+
+        for record in new:
+            lines = [
+                f"*** [SYNC] {record['severity']} {record['status']} {record['incident_id']} "
+                f"v{record['version']} ***",
+                f"    {record['category']} at {record['location']}: {record['title']}",
+                f"    {record['description']}",
+            ]
+            if record["attachment"] != "NONE":
+                lines.append(f"    Attachment: {record['attachment']}")
+            self.log.info("\n" + "\n".join(lines))
+
+        return len(new)
 
     # =========================================================
     # Receiving (udp-recv thread)

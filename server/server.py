@@ -4,9 +4,11 @@
 import json
 import logging
 import socket
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from common import config
 from common.net import disable_udp_connreset
 from common.protocol import (
     VALID_CATEGORIES,
@@ -20,6 +22,7 @@ from server.handlers.acks import AckHandler
 from server.handlers.attachments import AttachmentHandler
 from server.handlers.incidents import IncidentHandlers
 from server.handlers.status import StatusHandler
+from server.handlers.sync import SyncHandler
 from server.reliability import TimerManager
 from server.storage import Storage
 
@@ -51,7 +54,7 @@ DENIAL_TYPES = {
 
 class EmergencyServer:
 
-    def __init__(self, host=HOST, port=PORT, data_file=DATA_FILE):
+    def __init__(self, host=HOST, port=PORT, data_file=DATA_FILE, tcp_port=None):
 
         self.storage = Storage(data_file)
 
@@ -86,6 +89,14 @@ class EmergencyServer:
             # Phase 3
             "ATTACH_REQ": AttachmentHandler(self.storage).handle_attach_req,
         })
+
+        # Phase 3 (2.10): TCP socket for GET_ACTIVE_ALERTS.
+        # tcp_port=None -> config.SERVER_TCP_PORT, or 0 (any free port) when port is 0 (tests).
+        if tcp_port is None:
+            tcp_port = 0 if port == 0 else config.SERVER_TCP_PORT
+        self.tcp = socket.create_server((host, tcp_port))      # bind + listen
+        self.tcp_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tcp-sync")
+        self.sync = SyncHandler(self.storage)
 
     # -----------------------------------
     # Send a response to a client
@@ -229,11 +240,25 @@ class EmergencyServer:
         log.info("Processed DE-REGISTER for %s", message["name"])
 
     # -----------------------------------
+    # TCP accept loop (its own thread, so UDP never waits for TCP)
+    # -----------------------------------
+    def tcp_accept_loop(self):
+
+        while True:
+            try:
+                conn, address = self.tcp.accept()
+            except OSError:
+                break                       # socket closed at shutdown
+            self.tcp_workers.submit(self.sync.handle_connection, conn, address)
+    
+    # -----------------------------------
     # Start the server
     # -----------------------------------
     def serve_forever(self):
+        threading.Thread(target=self.tcp_accept_loop, name="tcp-listen", daemon=True).start()
 
         log.info("UDP server listening at %s", self.socket.getsockname())
+        log.info("TCP server listening at %s (GET_ACTIVE_ALERTS)", self.tcp.getsockname())
 
         try:
             while True:
@@ -248,6 +273,8 @@ class EmergencyServer:
 
         finally:
             self.timers.shutdown()
+            self.tcp.close()
+            self.tcp_workers.shutdown(wait=False)
             self.workers.shutdown(wait=True)
             self.socket.close()
 

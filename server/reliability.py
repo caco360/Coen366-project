@@ -33,6 +33,7 @@ class TimerManager:
         """Send a fan-out packet unless simulated loss drops it. Returns True if sent."""
 
         if random.random() < config.LOSS_RATE:
+            self.storage.increment_delivery_stat("simulated_drops")
             return False
 
         self.sendto(packet, address)
@@ -94,6 +95,7 @@ class TimerManager:
                 return
 
             entry["attempts"] += 1
+            self.storage.increment_delivery_stat("retransmissions")
             sent = self.transmit(entry["packet"], entry["address"])
 
             log.info(

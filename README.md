@@ -12,27 +12,11 @@ The full project will use **UDP** for registration, subscriptions, emergency ale
 
 We chose **JSON messages encoded as UTF-8 bytes** for the shared application-layer protocol.
 
-## Current progress
+## Implemented features
 
-**Implemented in the current Phase 1 starter:**
-- Shared JSON message building, encoding, decoding, and validation in `common/protocol.py`.
-- Thread-safe request-number generation and a CRC32 checksum helper.
-- A UDP server that receives client messages and dispatches them to the appropriate handler.
-- Registration and subscription handling, including invalid-request responses.
-- Basic JSON-file storage for registered users and subscriptions.
-- A small demo client that sends registration, subscription, unsubscribe, and deregistration requests.
-
-**Verified so far:**
-- The demo client received `REGISTERED` after registering Gianluca.
-- The demo client received `SUBSCRIBED` for `HALL/FIRE`.
-- The existing **15 protocol unit tests** passed.
-
-**Still to verify:**
-- Confirm from server logs or stored state that `UNSUBSCRIBE` and `DE-REGISTER` were processed. The demo client does not wait for success responses for these operations.
-- Test persistence and re-registration after a server restart.
-- Complete additional server/storage integration tests.
-
-**Not implemented yet:** Emergency publishing, notification acknowledgements and retries, incident updates and closure, safety reports, TCP synchronization, and peer-to-peer file transfers.
+The project includes registration and subscriptions, emergency alerts and safety reports,
+UDP acknowledgment and retry logic, direct TCP attachments, active-alert synchronization,
+persistent state, and the bonus features in the section below.
 
 ## Project structure
 
@@ -132,12 +116,6 @@ The Phase 1 server uses a local JSON file at `data/server_state.json` for user a
 To check the current data while the server is running, inspect the JSON file. To test that information survives a restart, register and subscribe a user **without deregistering**, restart the server, and inspect the restored state. The default demo deregisters its user at the end, so it is not a persistence test by itself.
 
 The server prints received messages, sent replies, and errors in its terminal. These logs are useful for the final demonstration.
-
-## Next development phases
-
-- **Phase 2:** Publish and distribute alerts; update and close incidents; implement `ALERT_ACK`, retransmissions for CRITICAL alerts and `ALL_CLEAR`, duplicate detection, and user safety reports.
-- **Phase 3:** Add UDP attachment discovery, direct peer-to-peer TCP downloads with checksums, TCP active-alert synchronization, crash recovery, and integrated failure tests.
-- **Final:** Complete the report, test cases, and full multi-client demonstration.
 
 ## Team workflow
 
@@ -318,3 +296,82 @@ Transfers never block the client's `udp-recv` thread or its command prompt.
 | `common/protocol.py` | `FileChecksum`; `ATTACH_DATA` no longer has a `data` field |
 | `common/config.py` | `TCP_WORKERS`, `TCP_CONNECT_TIMEOUT`, `TCP_IO_TIMEOUT`, `TRANSFER_ATTEMPTS`, `USER_DATA_DIR` |
 | `tests/test_attachments.py` | New: 15 tests (server checks, publisher serving, end-to-end, concurrent downloads, bad transfers) |
+
+## Bonus features
+
+| Feature | How it works |
+|---|---|
+| User and publisher authentication | Provide a server-side account file with a name, permitted role, and random per-account key. Clients sign UDP requests and TCP sync requests with HMAC-SHA256. A timestamp and single-use nonce reject replays within a server run. |
+| Secure TCP | TLS protects server sync and publisher attachments. Clients verify the certificate issuer and endpoint IP or hostname. TLS handshakes run in TCP workers. |
+| Incident dashboard | A read-only local webpage refreshes every two seconds and filters incidents by status and location. |
+| Campus map | The dashboard groups locations by campus and marks each location's active incident count and highest severity. This is a schematic. |
+| Priority queue | The UDP worker queue pulls CRITICAL publishes and updates, closures, and ACKs before ordinary waiting requests. Work already running continues normally. |
+| Attachment compression | With `CENRS_GZIP=1` on the requesting subscriber, the publisher uses gzip if it reduces the payload size. The header gives the wire size and, for gzip, the original size. The subscriber checks the decompressed size and original CRC32 before saving. |
+| Delivery statistics | The dashboard shows confirmed, pending, and unconfirmed deliveries and persistent totals for retransmissions and simulated drops. |
+
+### Run the bonus demo on Windows PowerShell
+
+Run these commands from the project root. Python 3.10+ is required. The credential setup also
+requires OpenSSL on PATH. Run setup once to generate fresh localhost certificates and account keys.
+
+```powershell
+python setup_bonus_demo.py
+```
+
+**Terminal 1 · Server**
+
+```powershell
+$env:CENRS_ACCOUNTS = "data/bonus/accounts.json"
+$env:CENRS_TLS_CERT = "data/bonus/server.pem"
+$env:CENRS_TLS_KEY = "data/bonus/server-key.pem"
+python -m server.server
+```
+
+**Terminal 2 · Publisher**
+
+```powershell
+$env:CENRS_AUTH_KEY = (Get-Content data/bonus/accounts.json -Raw | ConvertFrom-Json).CampusSecurity.key
+$env:CENRS_TLS_CA = "data/bonus/ca.pem"
+$env:CENRS_TLS_CERT = "data/bonus/publisher.pem"
+$env:CENRS_TLS_KEY = "data/bonus/publisher-key.pem"
+python -m client.client --name CampusSecurity --role PUBLISHER --port 6011 --auto-register
+```
+
+**Terminal 3 · Subscriber**
+
+```powershell
+$env:CENRS_AUTH_KEY = (Get-Content data/bonus/accounts.json -Raw | ConvertFrom-Json).Alice.key
+$env:CENRS_TLS_CA = "data/bonus/ca.pem"
+$env:CENRS_GZIP = "1"
+python -m client.client --name Alice --role SUBSCRIBER --port 6012 --auto-register
+```
+
+**Terminal 4 · Dashboard**
+
+```powershell
+python -m dashboard
+```
+
+Open [http://127.0.0.1:8080](http://127.0.0.1:8080). In Alice's terminal run
+`subscribe HALL FIRE`. Put a compressible file called `instructions.txt` in
+`data/user/CampusSecurity/shared/`. Then run this in the publisher terminal:
+
+```text
+publish FIRE HALL CRITICAL "Fire drill" "Use the nearest exit" instructions.txt
+```
+
+In Alice's terminal run `sync`, then `attach INC001 instructions.txt` using the actual
+incident ID printed by the publisher. The publisher log shows the wire bytes, original bytes,
+and whether gzip was used. The dashboard shows Hall's active incident and the delivery tally.
+For a retry demonstration, run `ack off` in Alice's terminal before publishing a second
+CRITICAL alert. After the third attempt and timeout, the dashboard shows an unconfirmed
+delivery. Run `ack on` to restore normal acknowledgments.
+
+Run the original plaintext demo in terminals without the bonus environment variables.
+The dashboard and priority queue also work in that mode. Use the generated credentials
+for this localhost demo. Generated keys and certificates stay inside the ignored `data/`
+directory. For multiple machines, use endpoint certificates covering their actual addresses,
+distribute the CA certificate to clients, and provision each client with its own account key.
+HMAC authenticates client requests to the server. UDP notifications and replies remain
+plaintext, the peer attachment listener verifies file availability, and certificates authenticate
+the listening TCP endpoints. Replay tracking is in memory and expires after 60 seconds.

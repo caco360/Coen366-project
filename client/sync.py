@@ -12,10 +12,9 @@ asks the server for the current state over a reliable TCP connection.
 """
 
 import json
-import socket
 
 from client.transfer import send_line
-from common import config
+from common import config, security
 from common.protocol import MalformedMessage, build_message, decode_message
 
 
@@ -37,9 +36,10 @@ def get_active_alerts(client):
     rq = client.rq.next()
 
     try:
-        with socket.create_connection(client.server_tcp, timeout=config.TCP_CONNECT_TIMEOUT) as conn:
+        with security.connect(client.server_tcp, config.TCP_CONNECT_TIMEOUT, client.tls_client) as conn:
             conn.settimeout(config.TCP_IO_TIMEOUT)
-            send_line(client, conn, build_message("GET_ACTIVE_ALERTS", rq=rq, name=client.name))
+            request = build_message("GET_ACTIVE_ALERTS", rq=rq, name=client.name)
+            send_line(client, conn, security.sign(request, client.auth_key))
 
             stream = conn.makefile("rb")
             header = read_line(client, stream)

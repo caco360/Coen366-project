@@ -31,8 +31,9 @@ MAX_LINE = 64 * 1024          # a request line longer than this is rejected as m
 
 class SyncHandler:
 
-    def __init__(self, storage):
+    def __init__(self, storage, accounts=None):
         self.storage = storage
+        self.accounts = accounts
 
     # -----------------------------------
     # Which incidents does this user get?
@@ -82,6 +83,8 @@ class SyncHandler:
                 log.info("[TCP RECV] GET_ACTIVE_ALERTS rq=%d name=%s from %s", rq, name, address)
 
                 try:
+                    if self.accounts and not self.accounts.verify(request, name):
+                        raise ValueError("Authentication_Failed")
                     incidents = self.active_incidents_for(name)
                 except ValueError as error:
                     self._send(conn, address, build_message(

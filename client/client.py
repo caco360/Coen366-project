@@ -23,6 +23,9 @@ The main thread's command shell (`help`, `sub`, `publish`, ...) lives in client/
 """
 
 import json
+import os
+
+from common import security
 import queue
 import socket
 import threading
@@ -53,6 +56,9 @@ class Client:
                  server=(config.SERVER_IP, config.SERVER_UDP_PORT), logfile=None,
                  data_dir=config.USER_DATA_DIR, server_tcp_port=config.SERVER_TCP_PORT):
 
+        self.auth_key = os.getenv("CENRS_AUTH_KEY")
+        self.tls_client = security.client_context()
+        self.tls_listener = security.listener_context() if role.upper() in ("PUBLISHER", "BOTH") else None
         self.name = name
         self.role = role.upper()
         self.server = tuple(server)
@@ -116,14 +122,20 @@ class Client:
         self.running = False
         self.sock.close()
         if self.tcp:
+            try:
+                self.tcp.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
             self.tcp.close()
+            self.tcp_listener.join()
+            self.tcp = None
             self.tcp_workers.shutdown(wait=False)
 
     # =========================================================
     # Sending
     # =========================================================
     def _send(self, message):
-        self.sock.sendto(encode_message(message), self.server)
+        self.sock.sendto(encode_message(security.sign(message, self.auth_key)), self.server)
         self.log.info("SEND %s", json.dumps(message, ensure_ascii=False))
 
     def request(self, msg_type, wait=REPLY_TIMEOUT, **fields):

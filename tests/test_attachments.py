@@ -307,7 +307,7 @@ class AttachEndToEndTests(unittest.TestCase):
     def fake_publisher(self, bad_first_answer):
         """Register a fake PUBLISHER whose TCP port is a socket in this test; it publishes map.pdf.
 
-        Connection 1 is answered by bad_first_answer(conn, rq); connection 2 correctly.
+        Connection 1 is answered by bad_first_answer(conn, rq, incident_id); connection 2 correctly.
         Returns (incident_id, list that receives the subscriber's reply line on connection 1).
         """
 
@@ -335,24 +335,24 @@ class AttachEndToEndTests(unittest.TestCase):
                     stream = conn.makefile("rb")
                     rq = decode_message(stream.readline())["rq"]
                     if attempt == 1:
-                        bad_first_answer(conn, rq)
+                        bad_first_answer(conn, rq, incident_id)
                         replies.append(decode_message(stream.readline()))
                     else:
-                        conn.sendall(self.header(rq, len(self.content), crc32_hex(self.content)))
+                        conn.sendall(self.header(rq, incident_id, len(self.content), crc32_hex(self.content)))
                         conn.sendall(self.content)
                         stream.readline()
 
         threading.Thread(target=serve, daemon=True).start()
         return incident_id, replies
 
-    def header(self, rq, size, checksum):
+    def header(self, rq, incident_id, size, checksum):
         return encode_message(build_message(
-            "ATTACH_DATA", rq=rq, incident_id="X", file_name="map.pdf",
+            "ATTACH_DATA", rq=rq, incident_id=incident_id, file_name="map.pdf",
             file_size=size, checksum=checksum)) + b"\n"
 
     def test_bad_checksum_then_good_is_retried(self):
-        def bad(conn, rq):
-            conn.sendall(self.header(rq, len(self.content), "00000000") + self.content)
+        def bad(conn, rq, incident_id):
+            conn.sendall(self.header(rq, incident_id, len(self.content), "00000000") + self.content)
 
         incident_id, replies = self.fake_publisher(bad)
         alice = self.make("Alice", "SUBSCRIBER")
@@ -361,8 +361,8 @@ class AttachEndToEndTests(unittest.TestCase):
         self.assertEqual(replies[0]["reason"], "Checksum_Mismatch")
 
     def test_incomplete_then_good_is_retried(self):
-        def bad(conn, rq):
-            conn.sendall(self.header(rq, len(self.content), crc32_hex(self.content))
+        def bad(conn, rq, incident_id):
+            conn.sendall(self.header(rq, incident_id, len(self.content), crc32_hex(self.content))
                          + self.content[:40])
             conn.shutdown(socket.SHUT_WR)            # stop sending, still read the reply
 

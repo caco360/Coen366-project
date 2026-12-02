@@ -26,6 +26,7 @@ class Storage:
             "incidents": {},
             "status_reports": {},
             "deliveries": {},
+            "delivery_stats": {"retransmissions": 0, "simulated_drops": 0},
             "incident_counter": 0      # Phase 2: last INC number handed out
         }
 
@@ -328,6 +329,12 @@ class Storage:
         with self.lock:
             key = self._ack_key(incident_id, version, name)
             self.data["deliveries"][key] = state
+            self._save()
+
+    def increment_delivery_stat(self, key):
+        with self.lock:
+            stats = self.data["delivery_stats"]
+            stats[key] = stats.get(key, 0) + 1
             self._save()
 
     def get_ack(self, incident_id, version, name):

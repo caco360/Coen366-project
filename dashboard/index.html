@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CENRS · Incident Dashboard</title>
+<style>
+:root { color-scheme: light; color: #172738; background: #edf2f6; font: 16px system-ui, sans-serif; }
+body { margin: 0; }
+header { padding: 2rem max(5vw, 1rem); color: #fff; background: #122b42; }
+h1, h2, h3, p { margin: 0; }
+header p { color: #bed2e5; margin-top: .4rem; }
+main { max-width: 1160px; margin: auto; padding: 1.5rem; display: grid; gap: 1.25rem; }
+section { background: #fff; padding: 1.25rem; border-radius: 12px; border: 1px solid #dce4ec; }
+.metrics { margin-top: 1rem; display: grid; grid-template-columns: repeat(auto-fit, minmax(135px, 1fr)); gap: .75rem; }
+.metric { background: #eff5fa; padding: 1rem; border-radius: 8px; }
+.metric strong { display: block; font-size: 1.75rem; }
+.map { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: .8rem; margin-top: 1rem; }
+.campus { border-radius: 8px; padding: .85rem; background: #edf3f1; border: 1px solid #d6e3df; }
+.buildings { display: grid; grid-template-columns: repeat(auto-fit, minmax(115px, 1fr)); gap: .6rem; margin-top: .7rem; }
+button { background: white; color: inherit; border: 1px solid #738695; border-radius: 6px; padding: .65rem; text-align: left; cursor: pointer; }
+button[aria-pressed="true"] { outline: 2px solid #163b61; outline-offset: 2px; }
+button[data-severity="CRITICAL"] { background: #fce4e4; border-color: #a11b2c; }
+button[data-severity="WARNING"] { background: #fff0d3; border-color: #a26a16; }
+button[data-severity="INFO"] { background: #dceefc; border-color: #265f8c; }
+.meta { color: #41586a; font-size: .92rem; margin-top: .35rem; }
+.list { display: grid; gap: .7rem; margin-top: .8rem; }
+article { border: 1px solid #dde5ec; border-left: 4px solid #325c80; border-radius: 6px; padding: .8rem; overflow-wrap: anywhere; }
+article p + p { margin-top: .35rem; }
+.controls { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .8rem; }
+#all { margin-top: .8rem; }
+@media (max-width: 600px) { .map { grid-template-columns: 1fr; } main { padding: .8rem; } }
+</style>
+</head>
+<body>
+<header><h1>Campus incident dashboard</h1><p id="connection" role="status">Connecting to CENRS…</p></header>
+<main>
+<section><h2>Delivery statistics</h2><div id="metrics" class="metrics"></div></section>
+<section>
+<h2>Campus map</h2><p class="meta">Schematic layout. Select a location to filter incidents.</p>
+<div class="map">
+  <div class="campus"><h3>Sir George Williams</h3><div id="sgw" class="buildings"></div></div>
+  <div class="campus"><h3>Loyola</h3><div id="loyola" class="buildings"></div></div>
+</div>
+<div class="buildings" id="campuswide"></div><button id="all" type="button" aria-pressed="true">Show all locations</button>
+</section>
+<section>
+<div class="controls"><h2>Incidents</h2><label>Status <select id="status"><option value="ACTIVE">Active</option><option value="CLOSED">Closed</option><option value="">All</option></select></label></div>
+<div id="incidents" class="list"></div>
+</section>
+</main>
+<script>
+const element = id => document.getElementById(id);
+const locations = [
+  ['sgw', 'HALL', 'Hall Building'], ['sgw', 'EV', 'EV Building'],
+  ['sgw', 'JMSB', 'John Molson'], ['sgw', 'SGW', 'SGW campus'],
+  ['loyola', 'LOYOLA', 'Loyola campus'], ['campuswide', 'ALL', 'Campus-wide alerts']
+];
+const severity = ['CRITICAL', 'WARNING', 'INFO'];
+let data = null;
+let locationFilter = '';
+const locationButtons = new Map();
+
+for (const [group, key, label] of locations) {
+  const button = document.createElement('button');
+  button.type = 'button';
+  button.onclick = () => { locationFilter = key; render(); };
+  element(group).append(button);
+  locationButtons.set(key, {button, label});
+}
+
+element('all').onclick = () => { locationFilter = ''; render(); };
+element('status').onchange = render;
+
+function render() {
+  if (!data) return;
+  const active = data.incidents.filter(incident => incident.status === 'ACTIVE');
+  for (const [key, {button, label}] of locationButtons) {
+    const here = active.filter(incident => incident.location === key);
+    const worst = severity.find(level => here.some(incident => incident.severity === level));
+    button.dataset.severity = worst || '';
+    button.textContent = label + ' · ' + here.length + ' active' + (worst ? ' · ' + worst : '');
+    button.setAttribute('aria-pressed', locationFilter === key);
+  }
+  element('all').setAttribute('aria-pressed', locationFilter === '');
+  const deliveries = data.deliveries;
+  element('metrics').replaceChildren();
+  for (const [label, value] of [
+    ['Active incidents', active.length], ['Confirmed', deliveries.CONFIRMED || 0],
+    ['Pending', deliveries.PENDING || 0],
+    ['Unconfirmed', (deliveries.UNCONFIRMED || 0) + (deliveries.UNCONFIRMED_RESTART || 0)],
+    ['Retransmissions', data.stats.retransmissions || 0], ['Simulated drops', data.stats.simulated_drops || 0]
+  ]) {
+    const card = document.createElement('div');
+    card.className = 'metric';
+    const count = document.createElement('strong');
+    count.textContent = value;
+    card.append(count, label);
+    element('metrics').append(card);
+  }
+  const status = element('status').value;
+  const incidents = data.incidents.filter(incident =>
+    (!status || incident.status === status) && (!locationFilter || incident.location === locationFilter));
+  element('incidents').replaceChildren();
+  for (const incident of incidents) {
+    const card = document.createElement('article');
+    const title = document.createElement('h3');
+    title.textContent = incident.title;
+    const meta = document.createElement('p');
+    meta.className = 'meta';
+    meta.textContent = [incident.incident_id, 'v' + incident.version, incident.location,
+                        incident.category, incident.severity, incident.status].join(' · ');
+    const description = document.createElement('p');
+    description.textContent = incident.description;
+    card.append(title, meta, description);
+    element('incidents').append(card);
+  }
+  if (!incidents.length) element('incidents').textContent = 'No incidents match these filters.';
+}
+
+async function refresh() {
+  try {
+    const response = await fetch('/api/state', {signal: AbortSignal.timeout(4000)});
+    if (!response.ok) throw new Error();
+    data = await response.json();
+    element('connection').textContent = 'Last refreshed at ' + new Date().toLocaleTimeString();
+    render();
+  } catch {
+    element('connection').textContent = 'Dashboard data unavailable. Retrying…';
+  } finally {
+    setTimeout(refresh, 2000);
+  }
+}
+
+refresh();
+</script>
+</body>
+</html>

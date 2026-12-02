@@ -2,6 +2,11 @@
 """CENRS Phase 1 UDP server."""
 
 import json
+import os
+from queue import Full
+
+from common import security
+from server.priority import PriorityWorkers
 import logging
 import socket
 import threading
@@ -56,6 +61,9 @@ class EmergencyServer:
 
     def __init__(self, host=HOST, port=PORT, data_file=DATA_FILE, tcp_port=None):
 
+        accounts_path = os.getenv("CENRS_ACCOUNTS")
+        self.accounts = security.Accounts(accounts_path) if accounts_path else None
+        self.tls = security.listener_context()
         self.storage = Storage(data_file)
 
         # Create the UDP socket
@@ -64,7 +72,7 @@ class EmergencyServer:
         self.socket.bind((host, port))
 
         # Allow multiple requests to be processed simultaneously
-        self.workers = ThreadPoolExecutor(max_workers=8)
+        self.workers = PriorityWorkers(8)
 
         # Connect message types to their functions
         self.handlers = {
@@ -96,7 +104,7 @@ class EmergencyServer:
             tcp_port = 0 if port == 0 else config.SERVER_TCP_PORT
         self.tcp = socket.create_server((host, tcp_port))      # bind + listen
         self.tcp_workers = ThreadPoolExecutor(max_workers=4, thread_name_prefix="tcp-sync")
-        self.sync = SyncHandler(self.storage)
+        self.sync = SyncHandler(self.storage, self.accounts)
 
     # -----------------------------------
     # Send a response to a client
@@ -132,10 +140,16 @@ class EmergencyServer:
             return
 
         try:
+            if self.accounts:
+                self.authenticate(message, address)
             response = handler(message, address)
 
         except ValueError as error:
-            self.reject(kind, message["rq"], address, str(error))
+            if kind == "ATTACH_REQ":
+                self.send(address, build_message("ATTACH_DENIED", rq=message["rq"],
+                          incident_id=message["incident_id"], reason=str(error)))
+            else:
+                self.reject(kind, message["rq"], address, str(error))
             return
 
         except Exception:
@@ -145,6 +159,15 @@ class EmergencyServer:
         # Only send a response when one is defined
         if response is not None:
             self.send(address, response)
+
+    def authenticate(self, message, address):
+        kind = message["type"]
+        name = message["name"] if kind == "REGISTER" else self.storage.online_name(address)
+        if name is None:
+            raise ValueError("Not_Registered")
+        if (kind in ("ALERT_ACK", "DE-REGISTER") and message["name"] != name
+                or not self.accounts.verify(message, name)):
+            raise ValueError("Authentication_Failed")
 
     # -----------------------------------
     # Reject an invalid request
@@ -249,7 +272,8 @@ class EmergencyServer:
                 conn, address = self.tcp.accept()
             except OSError:
                 break                       # socket closed at shutdown
-            self.tcp_workers.submit(self.sync.handle_connection, conn, address)
+            self.tcp_workers.submit(security.serve_tls, self.sync.handle_connection,
+                                    conn, self.tls, config.TCP_IO_TIMEOUT, address)
     
     # -----------------------------------
     # Start the server
@@ -266,7 +290,17 @@ class EmergencyServer:
                     data, address = self.socket.recvfrom(65535)
                 except ConnectionResetError:
                     continue   # stale ICMP error from an earlier send; UDP keeps going
-                self.workers.submit(self.handle, data, address)
+                try:
+                    message = decode_message(data)
+                    urgent = (message["type"] in ("CLOSE_ALERT", "ALERT_ACK") or
+                              (message["type"] in ("PUBLISH_ALERT", "UPDATE_ALERT")
+                               and message["severity"] == "CRITICAL"))
+                except MalformedMessage:
+                    urgent = False
+                try:
+                    self.workers.submit(self.handle, data, address, priority=0 if urgent else 1)
+                except Full:
+                    log.warning("UDP queue full, dropped request from %s", address)
 
         except KeyboardInterrupt:
             log.info("Server shutting down")

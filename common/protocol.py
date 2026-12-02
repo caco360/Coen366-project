@@ -352,6 +352,22 @@ def validate_message(message):
     required = schema["required"]
     optional = schema["optional"]
     allowed = required | optional | {"type"}
+    if msg_type in {"REGISTER", "DE-REGISTER", "SUBSCRIBE", "UNSUBSCRIBE", "PUBLISH_ALERT",
+                    "UPDATE_ALERT", "CLOSE_ALERT", "ALERT_ACK", "STATUS_REPORT", "ATTACH_REQ",
+                    "GET_ACTIVE_ALERTS"}:
+        allowed |= {"auth_nonce", "auth_time", "auth_tag"}
+    if msg_type == "GET_ATTACHMENT":
+        allowed.add("accept_gzip")
+        if "accept_gzip" in message and type(message["accept_gzip"]) is not bool:
+            raise MalformedMessage("Invalid_accept_gzip")
+    if msg_type == "ATTACH_DATA":
+        allowed.update(("encoding", "original_size"))
+        if message.get("encoding") == "gzip":
+            size = message.get("original_size")
+            if type(size) is not int or size < 0:
+                raise MalformedMessage("Invalid_original_size")
+        if message.get("encoding", "raw") not in ("raw", "gzip"):
+            raise MalformedMessage("Invalid_encoding")
 
     missing = required - message.keys()
     if missing:

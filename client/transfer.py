@@ -12,13 +12,17 @@ its log and its RQ counter.
 TCP framing: one newline-terminated JSON header, then exactly file_size raw bytes.
 """
 
+import gzip
 import json
+import os
+import tempfile
+import zlib
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from common import config
+from common import config, security
 from common.protocol import FileChecksum, MalformedMessage, build_message, decode_message, encode_message
 
 CHUNK_SIZE = 64 * 1024       # files are read and written in 64 KiB pieces
@@ -28,7 +32,7 @@ def send_line(client, conn, message):
     """TCP framing: one JSON message per line."""
 
     conn.sendall(encode_message(message) + b"\n")
-    client.log.info("TCP SEND %s", json.dumps(message, ensure_ascii=False))
+    client.log.info("TCP SEND %s", json.dumps(security.redact(message), ensure_ascii=False))
 
 
 # =========================================================
@@ -65,43 +69,52 @@ def download(client, info):
     """One TCP attempt. Returns ("ok" | "refused" | "retry", detail)."""
 
     incident_id, file_name = info["incident_id"], info["file_name"]
-    part = client.downloads / (file_name + ".part")     # renamed only once the CRC matches
+    if Path(file_name).name != file_name or file_name in ("", ".", ".."):
+        return "refused", "invalid file name"
+    part = None
+    wire = None
 
     try:
-        with socket.create_connection((info["ip"], info["tcp_port"]),
-                                      timeout=config.TCP_CONNECT_TIMEOUT) as conn:
+        with security.connect((info["ip"], info["tcp_port"]), config.TCP_CONNECT_TIMEOUT,
+                              client.tls_client) as conn:
             conn.settimeout(config.TCP_IO_TIMEOUT)
             rq = client.rq.next()
+            compression = {"accept_gzip": True} if os.getenv("CENRS_GZIP") == "1" else {}
             send_line(client, conn, build_message("GET_ATTACHMENT", rq=rq, subscriber_name=client.name,
-                                                  incident_id=incident_id, file_name=file_name))
+                                                  incident_id=incident_id, file_name=file_name,
+                                                  **compression))
 
             stream = conn.makefile("rb")
             header = decode_message(stream.readline())
             client.log.info("TCP RECV %s", json.dumps(header, ensure_ascii=False))
 
+            if any(header.get(key) != value for key, value in
+                   (("rq", rq), ("incident_id", incident_id), ("file_name", file_name))):
+                return "retry", "Attachment_Reply_Mismatch"
             if header["type"] == "ATTACH_ERROR":
                 return "refused", f"ATTACH_ERROR {header['reason']}"   # publisher said no
             if header["type"] != "ATTACH_DATA":
                 return "retry", f"unexpected reply {header['type']}"
 
             # Read exactly file_size bytes, computing the CRC as we go.
-            checksum = FileChecksum()
             remaining = header["file_size"]
-            with open(part, "wb") as f:
+            with tempfile.NamedTemporaryFile(dir=client.downloads, suffix=".part", delete=False) as f:
+                wire = Path(f.name)
                 while remaining:
                     chunk = stream.read(min(CHUNK_SIZE, remaining))
                     if not chunk:
                         break                                    # publisher closed early
                     f.write(chunk)
-                    checksum.update(chunk)
                     remaining -= len(chunk)
 
             if remaining:
                 error = "Incomplete_Transfer"
-            elif checksum.hexdigest() != header["checksum"]:
-                error = "Checksum_Mismatch"
             else:
-                error = None
+                try:
+                    part, checksum = restore_payload(wire, header)
+                    error = None if checksum.hexdigest() == header["checksum"] else "Checksum_Mismatch"
+                except (OSError, EOFError, zlib.error, ValueError):
+                    error = "Invalid_Compressed_Payload"
 
             if error:
                 send_line(client, conn, build_message("ATTACH_ERROR", rq=rq, incident_id=incident_id,
@@ -118,7 +131,38 @@ def download(client, info):
         return "retry", f"{type(error).__name__}: {error}"     # connect failure, timeout, ...
 
     finally:
-        part.unlink(missing_ok=True)                            # never leave a partial file
+        for temporary in {part, wire} - {None}:
+            temporary.unlink(missing_ok=True)
+
+
+def restore_payload(wire, header):
+    compressed = header.get("encoding") == "gzip"
+    checksum = FileChecksum()
+    if not compressed:
+        with wire.open("rb") as f:
+            for chunk in iter(lambda: f.read(CHUNK_SIZE), b""):
+                checksum.update(chunk)
+        return wire, checksum
+
+    remaining = header["original_size"]
+    restored = None
+    try:
+        with gzip.open(wire, "rb") as source, tempfile.NamedTemporaryFile(
+                dir=wire.parent, suffix=".part", delete=False) as target:
+            restored = Path(target.name)
+            for chunk in iter(lambda: source.read(min(CHUNK_SIZE, remaining + 1)), b""):
+                remaining -= len(chunk)
+                if remaining < 0:
+                    raise ValueError("Decompressed size exceeds header")
+                checksum.update(chunk)
+                target.write(chunk)
+            if remaining:
+                raise ValueError("Decompressed size is below header")
+        return restored, checksum
+    except BaseException:
+        if restored is not None:
+            restored.unlink(missing_ok=True)
+        raise
 
 
 # =========================================================
@@ -136,7 +180,9 @@ def start_listener(client):
     client.tcp = socket.create_server((client.ip, client.tcp_port))
     client.tcp_port = client.tcp.getsockname()[1]       # real port if 0 was given (tests)
     client.tcp_workers = ThreadPoolExecutor(config.TCP_WORKERS, thread_name_prefix="tcp-worker")
-    threading.Thread(target=accept_loop, args=(client,), name="tcp-listen", daemon=True).start()
+    client.tcp.settimeout(0.25)
+    client.tcp_listener = threading.Thread(target=accept_loop, args=(client,), name="tcp-listen", daemon=True)
+    client.tcp_listener.start()
 
 
 def accept_loop(client):
@@ -144,9 +190,12 @@ def accept_loop(client):
     while client.running:
         try:
             conn, _ = client.tcp.accept()
+        except socket.timeout:
+            continue
         except OSError:
             break                                       # socket closed by client.stop()
-        client.tcp_workers.submit(serve, client, conn)
+        client.tcp_workers.submit(security.serve_tls, lambda peer: serve(client, peer),
+                                  conn, client.tls_listener, config.TCP_IO_TIMEOUT)
 
 
 def serve(client, conn):
@@ -171,18 +220,36 @@ def serve(client, conn):
                 return
 
             path = client.shared / file_name
-            checksum = FileChecksum()
-            with open(path, "rb") as f:
-                for chunk in iter(lambda: f.read(CHUNK_SIZE), b""):
-                    checksum.update(chunk)
+            with path.open("rb") as source, tempfile.TemporaryFile() as packed:
+                checksum = FileChecksum()
+                size = 0
+                compress = request.get("accept_gzip", False)
+                if compress:
+                    with gzip.GzipFile(fileobj=packed, mode="wb", mtime=0) as compressor:
+                        for chunk in iter(lambda: source.read(CHUNK_SIZE), b""):
+                            checksum.update(chunk)
+                            size += len(chunk)
+                            compressor.write(chunk)
+                else:
+                    for chunk in iter(lambda: source.read(CHUNK_SIZE), b""):
+                        checksum.update(chunk)
+                        size += len(chunk)
 
-            client.log.info("Serving %s to %s (%s)", file_name, request["subscriber_name"], incident_id)
-            send_line(client, conn, build_message(
-                "ATTACH_DATA", rq=rq, incident_id=incident_id, file_name=file_name,
-                file_size=path.stat().st_size, checksum=checksum.hexdigest()))
+                packed_size = packed.tell()
+                use_gzip = compress and packed_size < size
+                payload = packed if use_gzip else source
+                length = packed_size if use_gzip else size
+                fields = {"encoding": "gzip", "original_size": size} if use_gzip else {}
+                client.log.info("Serving %s to %s (%s): %d of %d bytes, %s", file_name,
+                                request["subscriber_name"], incident_id, length, size,
+                                fields.get("encoding", "raw"))
+                send_line(client, conn, build_message(
+                    "ATTACH_DATA", rq=rq, incident_id=incident_id, file_name=file_name,
+                    file_size=length, checksum=checksum.hexdigest(), **fields))
 
-            with open(path, "rb") as f:
-                conn.sendfile(f)                        # the raw bytes right after the header
+                if length:
+                    payload.seek(0)
+                    conn.sendfile(payload, count=length)
 
             answer = stream.readline()                  # ATTACH_OK or ATTACH_ERROR
             client.log.info("TCP RECV %s", answer.decode("utf-8", "replace").strip() or "(closed)")
